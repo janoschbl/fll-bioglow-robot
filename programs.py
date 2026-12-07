@@ -59,16 +59,9 @@ def load(program, robot):
         robot.set_gyro_use(True)
         robot.set_drivebase_settings(800)
         robot.reset_heading(0)
-        
-                           
-        robot.straight(-710)
-        
-        robot.turn(-50)
-        robot.straight(10)  
-        robot.turn(-50)
-        robot.straight(95)
-        robot.turn(-90)
-       
+        robot.straight(700)
+        robot.turn(-45)
+        robot.turn(50)
 
     @program(5, "myzel")
     def myzelprogramm():
