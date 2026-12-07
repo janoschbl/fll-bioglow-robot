@@ -316,15 +316,100 @@ class Robot:
         angle = self.drive_base.angle()
         self.drive_base.reset(distance=distance, angle=angle)
 
-    def straight_task(self, distance, then=Stop.HOLD, timeout_ms=None):
+    # --- Bewegungen als Schritte ---------------------------------------------
+    # Jede Bewegung ist ein Generator (``_..._steps``): Er startet die Bewegung,
+    # liefert per ``yield`` die nächste Wartezeit in Millisekunden und gibt am
+    # Ende sein Ergebnis zurück. Die normalen Methoden führen ihn allein aus,
+    # ``multitask`` führt mehrere abwechselnd aus. Dadurch verhalten sich eine
+    # Methode und ihre ``..._task``-Variante genau gleich.
+
+    def _run(self, steps):
+        """Führt einen Bewegungsgenerator allein bis zum Ende aus.
+
+        :param steps: Generator einer Bewegung.
+        :return: Ergebnis der Bewegung.
+        """
+        try:
+            while True:
+                wait(next(steps))
+        except StopIteration as end:
+            return end.args[0] if end.args else None
+
+    def _pause_steps(self, milliseconds):
+        """Wartet abbrechbar innerhalb einer Bewegung.
+
+        :param milliseconds: Wartezeit in Millisekunden.
+        :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
+        """
+        timer = StopWatch()
+        while timer.time() < milliseconds:
+            self.check_abort()
+            self._telemetry_tick()
+            yield config.MOTION_POLL_MS
+
+    def straight_task(self, distance, then=Stop.HOLD, timeout_ms=None, precise=False):
         """Erstellt eine Geradeausaufgabe für ``multitask``.
 
-        :param distance: Relative Strecke in Millimetern.
-        :param then: Motorverhalten nach Abschluss der Bewegung.
-        :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
+        Parameter wie bei ``straight``.
+
         :return: Aufgabenbeschreibung für ``multitask``.
         """
-        return ("straight", distance, then, timeout_ms)
+        return ("drive", None, self._straight_steps, (distance, then, timeout_ms, precise))
+
+    def turn_task(
+        self,
+        angle,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        absolute=False,
+        precise=True,
+        stall_ms=None,
+    ):
+        """Erstellt eine Drehaufgabe für ``multitask``.
+
+        Parameter wie bei ``turn``.
+
+        :return: Aufgabenbeschreibung für ``multitask``.
+        """
+        return (
+            "drive",
+            None,
+            self._turn_steps,
+            (angle, then, timeout_ms, absolute, precise, stall_ms),
+        )
+
+    def turn_to_task(self, heading, then=Stop.HOLD, timeout_ms=None, precise=True, stall_ms=None):
+        """Erstellt eine Drehaufgabe auf einen absoluten Gyro-Zielwinkel.
+
+        Parameter wie bei ``turn_to``.
+
+        :return: Aufgabenbeschreibung für ``multitask``.
+        """
+        return self.turn_task(heading, then, timeout_ms, True, precise, stall_ms)
+
+    def arc_task(
+        self,
+        radius,
+        angle=None,
+        distance=None,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
+        """Erstellt eine Kreisbogenaufgabe für ``multitask``.
+
+        Parameter wie bei ``arc``.
+
+        :return: Aufgabenbeschreibung für ``multitask``.
+        :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde.
+        """
+        _check_arc_target(angle, distance)
+        return (
+            "drive",
+            None,
+            self._arc_steps,
+            (radius, angle, distance, then, timeout_ms, stall_ms),
+        )
 
     def motor_angle_task(
         self,
@@ -333,170 +418,179 @@ class Robot:
         angle,
         then=Stop.HOLD,
         timeout_ms=None,
+        stall_ms=None,
     ):
         """Erstellt eine Motorwinkelaufgabe für ``multitask``.
 
-        :param motor: Zu bewegender Anbaumotor.
-        :param speed: Motorgeschwindigkeit in Grad pro Sekunde.
-        :param angle: Relativer Motorwinkel in Grad.
-        :param then: Motorverhalten nach Abschluss der Bewegung.
-        :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
+        Parameter wie bei ``motor_angle``.
+
         :return: Aufgabenbeschreibung für ``multitask``.
         """
-        return ("motor_angle", motor, speed, angle, then, timeout_ms)
+        return (
+            "motor",
+            motor,
+            self._motor_angle_steps,
+            (motor, speed, angle, then, timeout_ms, stall_ms),
+        )
+
+    def motor_target_task(
+        self,
+        motor,
+        speed,
+        target,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
+        """Erstellt eine Motorzielaufgabe für ``multitask``.
+
+        Parameter wie bei ``motor_target``.
+
+        :return: Aufgabenbeschreibung für ``multitask``.
+        """
+        return (
+            "motor",
+            motor,
+            self._motor_target_steps,
+            (motor, speed, target, then, timeout_ms, stall_ms),
+        )
+
+    def motor_time_task(
+        self,
+        motor,
+        speed,
+        time,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
+        """Erstellt eine Motorzeitaufgabe für ``multitask``.
+
+        Parameter wie bei ``motor_time``.
+
+        :return: Aufgabenbeschreibung für ``multitask``.
+        """
+        return (
+            "motor",
+            motor,
+            self._motor_time_steps,
+            (motor, speed, time, then, timeout_ms, stall_ms),
+        )
+
+    def motor_until_stalled_task(
+        self,
+        motor,
+        speed=300,
+        then=Stop.COAST,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
+        """Erstellt eine Aufgabe, die einen Motor bis zur Blockade dreht.
+
+        Parameter wie bei ``motor_until_stalled``.
+
+        :return: Aufgabenbeschreibung für ``multitask``.
+        :raises ValueError: Wenn ``speed`` gleich null ist.
+        """
+        if speed == 0:
+            raise ValueError("motor_until_stalled needs a non-zero speed")
+        return (
+            "motor",
+            motor,
+            self._motor_until_stalled_steps,
+            (motor, speed, then, timeout_ms, stall_ms),
+        )
 
     def multitask(self, *tasks):
         """Führt mehrere Fahr- und Motoraufgaben gleichzeitig aus.
 
-        :param tasks: Mit ``straight_task`` oder ``motor_angle_task`` erstellte Aufgaben.
-        :return: ``True`` nach erfolgreichem Abschluss aller Aufgaben.
+        Jede Aufgabe endet für sich: Überschreitet eine ihr Zeitlimit oder
+        blockiert ihr Motor, wird nur sie gestoppt, die anderen laufen weiter.
+        Erlaubt sind eine Fahraufgabe (straight, turn, turn_to, arc) und je
+        Motor eine Motoraufgabe.
+
+        :param tasks: Mit den ``..._task``-Methoden erstellte Aufgaben.
+        :return: ``True``, wenn alle Aufgaben ihr Ziel erreicht haben, sonst ``False``.
         :raises ValueError: Wenn eine Aufgabenbeschreibung ungültig ist.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn eine Aufgabe ihr Zeitlimit überschreitet.
         """
         if not tasks:
             raise ValueError("multitask needs at least one task")
 
-        active = []
         drive_task_seen = False
         attachment_motors = []
+        for task in tasks:
+            if (
+                not isinstance(task, tuple)
+                or len(task) != 4
+                or task[0] not in ("drive", "motor")
+            ):
+                raise ValueError("invalid multitask task")
+            if task[0] == "drive":
+                if drive_task_seen:
+                    raise ValueError("multitask accepts only one drive task")
+                drive_task_seen = True
+            else:
+                if task[1] in attachment_motors:
+                    raise ValueError("a motor can only have one task")
+                attachment_motors.append(task[1])
 
         self.check_abort()
+        running = []
+        success = True
 
         try:
             for task in tasks:
-                if not isinstance(task, tuple) or not task:
-                    raise ValueError("invalid multitask task")
+                running.append([task[2](*task[3]), 0])
 
-                task_type = task[0]
-                timer = StopWatch()
-
-                if task_type == "straight":
-                    if len(task) != 4:
-                        raise ValueError("invalid straight task")
-                    if drive_task_seen:
-                        raise ValueError("multitask accepts only one drive task")
-
-                    distance, then, timeout_ms = task[1:]
-                    timeout_ms = (
-                        config.DRIVE_TIMEOUT_MS
-                        if timeout_ms is None
-                        else timeout_ms
-                    )
-                    self._telemetry_event("straight", 0, distance)
-                    self._reset_drive_control()
-                    self.drive_base.straight(distance, then=then, wait=False)
-                    start_distance = self.drive_base.distance()
-                    active.append({
-                        "done": self.drive_base.done,
-                        "timer": timer,
-                        "timeout_ms": timeout_ms,
-                        "name": "straight",
-                        "values": distance,
-                        "stop": self.stop_drive,
-                        "progress": lambda start=start_distance: abs(
-                            self.drive_base.distance() - start
-                        ),
-                        "min_progress": config.MOTION_MIN_PROGRESS_MM,
-                        "armed": False,
-                        "saw_not_done": False,
-                    })
-                    drive_task_seen = True
-                elif task_type == "motor_angle":
-                    if len(task) != 6:
-                        raise ValueError("invalid motor_angle task")
-
-                    motor, speed, angle, then, timeout_ms = task[1:]
-                    if motor in attachment_motors:
-                        raise ValueError("a motor can only have one task")
-
-                    timeout_ms = (
-                        config.MOTOR_TIMEOUT_MS
-                        if timeout_ms is None
-                        else timeout_ms
-                    )
-                    self._telemetry_event("motor_angle", 0, speed, angle)
-                    motor.run_angle(speed, angle, then=then, wait=False)
-                    start_angle = motor.angle()
-                    active.append({
-                        "done": motor.done,
-                        "timer": timer,
-                        "timeout_ms": timeout_ms,
-                        "name": "motor_angle",
-                        "values": (speed, angle),
-                        "stop": lambda motor=motor: self.stop_attachment(motor),
-                        "progress": lambda motor=motor, start=start_angle: abs(
-                            motor.angle() - start
-                        ),
-                        "min_progress": config.MOTION_MIN_PROGRESS_DEG,
-                        "armed": False,
-                        "saw_not_done": False,
-                    })
-                    attachment_motors.append(motor)
-                else:
-                    raise ValueError("unsupported multitask task: " + str(task_type))
-
-            while active:
-                self.check_abort()
-                self._telemetry_tick()
-
-                for action in active[:]:
-                    done_state = action["done"]()
-                    if not done_state:
-                        action["saw_not_done"] = True
-
-                    if not action["armed"]:
-                        if (
-                            action["progress"]() >= action["min_progress"]
-                            or (
-                                action["saw_not_done"]
-                                and action["timer"].time()
-                                >= config.MOTION_START_GUARD_MS
-                            )
-                        ):
-                            action["armed"] = True
-
-                    if action["armed"] and done_state:
-                        name = action["name"]
-                        values = action["values"]
-                        if name == "straight":
-                            self._telemetry_event(name, 1, values)
-                        else:
-                            self._telemetry_event(name, 1, values[0], values[1])
-                        active.remove(action)
-                    elif action["timer"].time() >= action["timeout_ms"]:
-                        raise MotionTimeout(action["name"] + " timed out")
-
-                if active:
-                    wait(config.MOTION_POLL_MS)
-        except Exception:
-            for action in active:
-                action["stop"]()
+            while running:
+                for item in running[:]:
+                    try:
+                        item[1] = next(item[0])
+                    except StopIteration as end:
+                        running.remove(item)
+                        result = end.args[0] if end.args else None
+                        if result is False or result is None:
+                            success = False
+                if running:
+                    wait(min(item[1] for item in running))
+        except BaseException:
+            # Abbruch oder Fehler: alle noch laufenden Aufgaben aufräumen.
+            for item in running:
+                try:
+                    item[0].close()
+                except Exception as error:
+                    config.protokolliere("MULTITASK_CLOSE_ERROR", str(error))
             raise
 
-        return True
+        return success
 
-    def _wait_until_done(
+    def _watch_steps(
         self,
         done,
+        position,
         timeout_ms,
-        action_name,
-        progress=None,
-        min_progress=0,
-        completion=None,
+        min_progress,
+        stall_ms=0,
+        stall_progress=0,
     ):
-        """Wartet überwacht auf den Abschluss einer asynchronen Bewegung.
+        """Überwacht eine laufende Bewegung bis zum Ende.
 
         :param done: Funktion, die den Abschlusszustand liefert.
+        :param position: Funktion, die die aktuelle Position liefert.
         :param timeout_ms: Maximale Dauer in Millisekunden.
-        :param action_name: Bewegungsname für Fehlermeldungen.
-        :param progress: Optionale Funktion zur Fortschrittsmessung.
-        :param min_progress: Mindestfortschritt zum Aktivieren der Abschlussprüfung.
-        :param completion: Optionale zusätzliche Abschlussprüfung.
+        :param min_progress: Weg, ab dem ``done`` sicher zur neuen Bewegung gehört.
+        :param stall_ms: So lange darf sich die Position nicht um
+            ``stall_progress`` ändern, bevor die Bewegung als blockiert gilt;
+            0 schaltet die Prüfung ab.
+        :param stall_progress: Kleinste Positionsänderung, die als Bewegung zählt.
+        :return: ``"done"``, ``"stalled"`` oder ``"timeout"``.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
         """
         timer = StopWatch()
+        start = position()
+        last_position = start
+        last_move_ms = 0
         armed = False
         saw_not_done = False
 
@@ -504,33 +598,35 @@ class Robot:
             self.check_abort()
             self._telemetry_tick()
 
+            now = timer.time()
+            current = position()
             done_state = done()
             if not done_state:
                 saw_not_done = True
 
-            if not armed:
-                progress_reached = (
-                    progress is not None and progress() >= min_progress
-                )
-                if progress_reached or (
-                    timer.time() >= config.MOTION_START_GUARD_MS
+            if not armed and (
+                abs(current - start) >= min_progress
+                or (
+                    now >= config.MOTION_START_GUARD_MS
                     and (min_progress <= 0 or saw_not_done)
-                ):
-                    armed = True
-
-            if armed:
-                is_done = (
-                    completion(done_state)
-                    if completion is not None
-                    else done_state
                 )
-                if is_done:
-                    return
+            ):
+                armed = True
 
-            if timer.time() >= timeout_ms:
-                raise MotionTimeout(action_name + " timed out")
+            if armed and done_state:
+                return "done"
 
-            wait(config.MOTION_POLL_MS)
+            if abs(current - last_position) >= stall_progress:
+                last_position = current
+                last_move_ms = now
+            elif stall_ms and now - last_move_ms >= stall_ms:
+                # Steht still: fertig, wenn auch die Bewegung als beendet gilt.
+                return "done" if done_state else "stalled"
+
+            if now >= timeout_ms:
+                return "timeout"
+
+            yield config.MOTION_POLL_MS
 
     def straight(self, distance, then=Stop.HOLD, timeout_ms=None, precise=False):
         """Faehrt eine relative Strecke praezise und moeglichst gerade.
@@ -547,8 +643,11 @@ class Robot:
             und Endanflug bleiben aktiv. Bei False gilt timeout_ms.
         :return: True nach erfolgreichem Abschluss, False bei Zeitlimit oder Blockade.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wird nicht mehr geworfen; die Fahrt endet nur selbst.
         """
+        return self._run(self._straight_steps(distance, then, timeout_ms, precise))
+
+    def _straight_steps(self, distance, then, timeout_ms, precise):
+        """Schritte von ``straight``."""
         self.check_abort()
         self._telemetry_event("straight", 0, distance)
         if distance == 0:
@@ -645,16 +744,14 @@ class Robot:
                 if max(abs(err_l), abs(err_r)) > q["max_lag"]:
                     self.brake_drive()
                     config.protokolliere("STRAIGHT_BLOCKED", "ms", tm, "err_l", err_l, "err_r", err_r)
-                    timed_out = True  # Blockade beendet nur diese Fahrt, nicht das Programm
                     raise MotionTimeout("straight blocked")
                 if tm >= t_end_ms:
                     break
                 if use_timeout and tm > timeout_ms:
                     self.brake_drive()
                     config.protokolliere("STRAIGHT_TIMEOUT", "ms", tm, "target", target)
-                    timed_out = True
                     raise MotionTimeout("straight timed out")
-                wait(q["loop_ms"])
+                yield q["loop_ms"]
 
             # Endanflug: Strecke und Richtung gemeinsam aufs Ziel
             for attempt in range(1, q["tries"] + 1):
@@ -672,7 +769,7 @@ class Robot:
                     self._telemetry_tick()
                     if settle.time() > 60 and abs(left.speed()) < 15 and abs(right.speed()) < 15:
                         break
-                    wait(q["loop_ms"])
+                    yield q["loop_ms"]
                 here = (left.angle() + right.angle()) * 0.5 * mm_deg
                 herr = heading_goal - self.hub.imu.heading()
                 config.protokolliere("STRAIGHT_SETTLE", attempt, "err_mm", here - target, "herr", herr, "ms", settle.time())
@@ -688,15 +785,16 @@ class Robot:
             here = (left.angle() + right.angle()) * 0.5 * mm_deg
             config.protokolliere("STRAIGHT_DONE", "ms", timer.time(), "error_mm", here - target,
                   "heading_err", heading_goal - self.hub.imu.heading())
-        except ProgramAborted:
+        except MotionTimeout:
+            # Blockade oder Zeitlimit beendet nur diese Fahrt, nicht das Programm.
+            self.stop_drive()
+            self._telemetry_event("straight", 2, distance)
+            timed_out = True
+        except BaseException:
+            # Abbruch durch den Benutzer oder durch multitask.
             self.stop_drive()
             self._telemetry_event("straight", 2, distance)
             raise
-        except MotionTimeout:
-            self.stop_drive()
-            self._telemetry_event("straight", 2, distance)
-            if not timed_out:
-                raise
         finally:
             for motor, lim, tol in zip((left, right), saved_limits, saved_tol):
                 motor.control.limits(lim[0], lim[1], lim[2])
@@ -704,29 +802,30 @@ class Robot:
 
         self._reset_drive_control()
         if timed_out:
-            # Nur diese Fahrt abbrechen, das Programm laeuft weiter.
             return False
         self._telemetry_event("straight", 1, distance)
         return True
 
-    def _turn_once(
+    def _turn_once_steps(
         self,
         angle,
         then,
         timeout_ms,
         absolute,
         target_angle,
+        stall_ms,
     ):
-        """Führt einen überwachten Drehabschnitt bis zum Zielwinkel aus.
+        """Führt einen überwachten Pybricks-Drehbefehl bis zum Zielwinkel aus.
 
         :param angle: An die DriveBase übergebener Drehwinkel in Grad.
         :param then: Motorverhalten nach Abschluss des Drehbefehls.
         :param timeout_ms: Maximale Dauer in Millisekunden.
         :param absolute: Verwendet bei ``True`` einen absoluten Drehbefehl.
         :param target_angle: Zu überwachender absoluter Gyro-Zielwinkel.
+        :param stall_ms: Zeit ohne Drehfortschritt bis zur Blockade; 0 = aus.
         :return: Quelle des erkannten Bewegungsabschlusses.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
+        :raises MotionTimeout: Bei Zeitlimit oder Blockade.
         """
         self.stop_drive()
         start_angle = self.drive_base.angle()
@@ -741,6 +840,8 @@ class Robot:
         next_log = 0
         armed = False
         saw_not_done = False
+        last_angle = start_angle
+        last_progress_ms = 0
 
         config.protokolliere(
             "TURN_START",
@@ -816,6 +917,12 @@ class Robot:
                 )
                 return "pybricks"
 
+            if abs(current_angle - last_angle) >= config.SMOOTH_TURN_STALL_PROGRESS_DEG:
+                last_angle = current_angle
+                last_progress_ms = elapsed
+            elif stall_ms and elapsed - last_progress_ms >= stall_ms:
+                raise MotionTimeout("turn made no progress")
+
             if elapsed >= timeout_ms:
                 config.protokolliere(
                     "TURN_TIMEOUT",
@@ -828,9 +935,9 @@ class Robot:
                 )
                 raise MotionTimeout("turn timed out")
 
-            wait(config.MOTION_POLL_MS)
+            yield config.MOTION_POLL_MS
 
-    def _turn_one_pass(self, angle, absolute, timeout_ms):
+    def _turn_one_pass_steps(self, angle, absolute, timeout_ms, stall_ms):
         """Dreht einmalig mit Gyro-Rückmeldung und angepasstem Geschwindigkeitsprofil."""
         self.check_abort()
         self.drive_base.brake()
@@ -873,7 +980,7 @@ class Robot:
                              + rate * rate / (2 * config.SMOOTH_TURN_BRAKE_DECEL))
                 if remaining <= stop_lead:
                     self.drive_base.brake()
-                    self.wait(config.SMOOTH_TURN_SETTLE_MS)
+                    yield from self._pause_steps(config.SMOOTH_TURN_SETTLE_MS)
                     settle_timer = StopWatch()
                     stable_since = None
                     while True:
@@ -890,7 +997,7 @@ class Robot:
                             stable_since = None
                         if settle_now >= config.SMOOTH_TURN_SETTLE_TIMEOUT_MS:
                             raise MotionTimeout("smooth turn did not settle after braking")
-                        wait(config.MOTION_POLL_MS)
+                        yield config.MOTION_POLL_MS
                     final = self.drive_base.angle()
                     error = target - final
                     brake_travel = (final - heading) * direction
@@ -907,7 +1014,7 @@ class Robot:
 
                 if now >= limit_ms:
                     raise MotionTimeout("smooth turn timed out")
-                if now - last_progress_ms >= config.SMOOTH_TURN_STALL_MS:
+                if stall_ms and now - last_progress_ms >= stall_ms:
                     raise MotionTimeout("smooth turn made no progress")
 
                 approach = remaining - stop_lead
@@ -921,8 +1028,8 @@ class Robot:
                           "remaining", remaining, "rate", rate,
                           "command_rate", command_rate)
                     next_log_ms = now + config.TURN_LOG_INTERVAL_MS
-                wait(config.MOTION_POLL_MS)
-        except Exception:
+                yield config.MOTION_POLL_MS
+        except BaseException:
             self.drive_base.brake()
             self._telemetry_event("turn", 2, angle)
             raise
@@ -934,21 +1041,36 @@ class Robot:
         timeout_ms=None,
         absolute=False,
         precise=True,
+        stall_ms=None,
     ):
         """Dreht relativ oder absolut mit einem geregelten Ein-Pass-Profil.
 
         :param angle: Relativer Drehwinkel oder absoluter Zielwinkel in Grad.
         :param then: Motorverhalten nach Abschluss einer unpräzisen Drehung.
-        :param timeout_ms: Maximale Dauer der Hauptdrehung in Millisekunden.
+        :param timeout_ms: Maximale Dauer der Drehung in Millisekunden.
         :param absolute: Interpretiert ``angle`` bei ``True`` als absoluten Zielwinkel.
         :param precise: Verwendet die kontinuierliche Ein-Pass-Drehung.
-        :return: ``True`` nach erfolgreichem Abschluss.
+        :param stall_ms: So lange darf sich der Gyro-Winkel nicht ändern, bevor
+            die Drehung als blockiert endet. ``None`` nimmt
+            ``SMOOTH_TURN_STALL_MS``, 0 schaltet die Prüfung ab.
+        :return: ``True`` nach erfolgreichem Abschluss, ``False`` bei Zeitlimit
+            oder Blockade; das Programm läuft weiter.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :return False: Wenn Ziel oder Zeitlimit nicht erreicht wurden; das Programm laeuft weiter.
         """
+        return self._run(
+            self._turn_steps(angle, then, timeout_ms, absolute, precise, stall_ms)
+        )
+
+    def _turn_steps(self, angle, then, timeout_ms, absolute, precise, stall_ms):
+        """Schritte von ``turn``."""
+        if stall_ms is None:
+            stall_ms = config.SMOOTH_TURN_STALL_MS
+
         if precise:
             try:
-                return self._turn_one_pass(angle, absolute, timeout_ms)
+                return (
+                    yield from self._turn_one_pass_steps(angle, absolute, timeout_ms, stall_ms)
+                )
             except MotionTimeout as error:
                 self.stop_drive()
                 config.protokolliere("TURN_TIMEOUT_SKIPPED", str(error))
@@ -971,95 +1093,23 @@ class Robot:
         )
 
         try:
-            turn_timeout = (
-                config.DRIVE_TIMEOUT_MS if timeout_ms is None else timeout_ms
-            )
-            turn_then = Stop.BRAKE if precise else then
-            if precise:
-                delta = target_angle - start_angle
-                if delta > 0:
-                    compensation = config.TURN_COMPENSATION_DEG
-                elif delta < 0:
-                    compensation = -config.TURN_COMPENSATION_DEG
-                else:
-                    compensation = 0
-                commanded_angle = (
-                    target_angle + compensation
-                    if absolute
-                    else angle + compensation
-                )
-            else:
-                commanded_angle = angle
-
-            self._turn_once(
-                commanded_angle,
-                turn_then,
-                turn_timeout,
+            yield from self._turn_once_steps(
+                angle,
+                then,
+                config.DRIVE_TIMEOUT_MS if timeout_ms is None else timeout_ms,
                 absolute,
                 target_angle,
+                stall_ms,
             )
-
-            if precise:
-                self.wait(config.TURN_BRAKE_SETTLE_MS)
-                error = target_angle - self.drive_base.angle()
-                for attempt in range(config.TURN_CORRECTION_ATTEMPTS):
-                    if abs(error) <= config.TURN_COMPLETION_TOLERANCE_DEG:
-                        break
-                    compensation = (
-                        config.TURN_COMPENSATION_DEG
-                        if error > 0
-                        else -config.TURN_COMPENSATION_DEG
-                    )
-                    correction = error + compensation
-                    config.protokolliere(
-                        "TURN_CORRECTION_START",
-                        "attempt", attempt + 1,
-                        "target", target_angle,
-                        "angle", self.drive_base.angle(),
-                        "error", error,
-                        "command", correction,
-                    )
-                    self._turn_once(
-                        correction,
-                        Stop.BRAKE,
-                        config.TURN_CORRECTION_TIMEOUT_MS,
-                        False,
-                        target_angle,
-                    )
-                    self.wait(config.TURN_BRAKE_SETTLE_MS)
-                    error = target_angle - self.drive_base.angle()
-                    config.protokolliere(
-                        "TURN_CORRECTION_RESULT",
-                        "attempt", attempt + 1,
-                        "target", target_angle,
-                        "angle", self.drive_base.angle(),
-                        "error", error,
-                    )
-
-                if abs(error) > config.TURN_COMPLETION_TOLERANCE_DEG:
-                    config.protokolliere(
-                        "TURN_TARGET_TIMEOUT",
-                        "target", target_angle,
-                        "angle", self.drive_base.angle(),
-                        "error", error,
-                    )
-                    raise MotionTimeout("turn target not reached")
-
-                config.protokolliere(
-                    "TURN_ACCURACY_OK",
-                    "target", target_angle,
-                    "angle", self.drive_base.angle(),
-                    "error", error,
-                )
-        except ProgramAborted:
-            self.stop_drive()
-            self._telemetry_event("turn", 2, angle)
-            raise
         except MotionTimeout as error:
             self.stop_drive()
             self._telemetry_event("turn", 2, angle)
             config.protokolliere("TURN_TIMEOUT_SKIPPED", str(error))
             return False
+        except BaseException:
+            self.stop_drive()
+            self._telemetry_event("turn", 2, angle)
+            raise
 
         config.protokolliere(
             "TURN_FINISH",
@@ -1069,16 +1119,17 @@ class Robot:
         self._telemetry_event("turn", 1, angle)
         return True
 
-    def turn_to(self, heading, then=Stop.HOLD, timeout_ms=None, precise=True):
+    def turn_to(self, heading, then=Stop.HOLD, timeout_ms=None, precise=True, stall_ms=None):
         """Dreht auf einen absoluten Gyro-Zielwinkel.
 
         :param heading: Absoluter Zielwinkel in Grad.
         :param then: Motorverhalten nach Abschluss einer unpräzisen Drehung.
-        :param timeout_ms: Maximale Dauer der Hauptdrehung in Millisekunden.
+        :param timeout_ms: Maximale Dauer der Drehung in Millisekunden.
         :param precise: Verwendet die kontinuierliche Ein-Pass-Drehung.
-        :return: ``True`` nach erfolgreichem Abschluss.
+        :param stall_ms: Zeit ohne Drehfortschritt bis zur Blockade, wie bei ``turn``.
+        :return: ``True`` nach erfolgreichem Abschluss, ``False`` bei Zeitlimit
+            oder Blockade; das Programm läuft weiter.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :return False: Wenn Ziel oder Zeitlimit nicht erreicht wurden; das Programm laeuft weiter.
         """
         return self.turn(
             heading,
@@ -1086,6 +1137,7 @@ class Robot:
             timeout_ms=timeout_ms,
             absolute=True,
             precise=precise,
+            stall_ms=stall_ms,
         )
 
     def arc(
@@ -1095,6 +1147,7 @@ class Robot:
         distance=None,
         then=Stop.HOLD,
         timeout_ms=None,
+        stall_ms=None,
     ):
         """Fährt einen Kreisbogen mit Winkel- oder Streckenziel.
 
@@ -1103,21 +1156,28 @@ class Robot:
         :param distance: Optionale relative Bogenstrecke in Millimetern.
         :param then: Motorverhalten nach Abschluss der Bewegung.
         :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :return: ``True`` nach erfolgreichem Abschluss.
+        :param stall_ms: So lange darf sich kein Rad drehen, bevor der Bogen
+            als blockiert endet. ``None`` nimmt ``DRIVE_STALL_MS``, 0 schaltet
+            die Prüfung ab.
+        :return: ``True`` nach erfolgreichem Abschluss, ``False`` bei Zeitlimit
+            oder Blockade; das Programm läuft weiter.
         :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
         """
-        if angle is None and distance is None:
-            raise ValueError("arc needs angle or distance")
-        if angle is not None and distance is not None:
-            raise ValueError("arc accepts angle or distance, not both")
+        _check_arc_target(angle, distance)
+        return self._run(
+            self._arc_steps(radius, angle, distance, then, timeout_ms, stall_ms)
+        )
 
+    def _arc_steps(self, radius, angle, distance, then, timeout_ms, stall_ms):
+        """Schritte von ``arc``."""
         self.check_abort()
         self._telemetry_event("arc", 0, radius, angle if angle is not None else distance)
         self.stop_drive()
-        start_distance = self.drive_base.distance()
-        start_angle = self.drive_base.angle()
+        left = self.left_drive_motor
+        right = self.right_drive_motor
+        left_start = left.angle()
+        right_start = right.angle()
 
         if angle is not None:
             self.drive_base.arc(radius, angle=angle, then=then, wait=False)
@@ -1125,29 +1185,27 @@ class Robot:
             self.drive_base.arc(radius, distance=distance, then=then, wait=False)
 
         try:
-            self._wait_until_done(
+            # Das äußere Rad dreht sich bei jedem Bogen; daran wird Fortschritt gemessen.
+            outcome = yield from self._watch_steps(
                 self.drive_base.done,
+                lambda: max(
+                    abs(left.angle() - left_start),
+                    abs(right.angle() - right_start),
+                ),
                 config.DRIVE_TIMEOUT_MS if timeout_ms is None else timeout_ms,
-                "arc",
-                progress=(
-                    (lambda: abs(self.drive_base.angle() - start_angle))
-                    if angle is not None
-                    else (lambda: abs(self.drive_base.distance() - start_distance))
-                ),
-                min_progress=(
-                    config.MOTION_MIN_PROGRESS_DEG
-                    if angle is not None
-                    else config.MOTION_MIN_PROGRESS_MM
-                ),
+                config.MOTION_MIN_PROGRESS_DEG,
+                config.DRIVE_STALL_MS if stall_ms is None else stall_ms,
+                config.DRIVE_STALL_PROGRESS_DEG,
             )
-        except ProgramAborted:
+        except BaseException:
             self.stop_drive()
             self._telemetry_event("arc", 2, radius)
             raise
-        except MotionTimeout as error:
+
+        if outcome != "done":
             self.stop_drive()
             self._telemetry_event("arc", 2, radius)
-            config.protokolliere("ARC_TIMEOUT_SKIPPED", str(error))
+            config.protokolliere("ARC_SKIPPED", outcome)
             return False
 
         self._telemetry_event("arc", 1, radius)
@@ -1174,66 +1232,178 @@ class Robot:
             self.stop_drive()
             self._telemetry_event("drive", 2, speed, turn_rate)
 
-    def motor_angle(self, motor, speed, angle, then=Stop.HOLD, timeout_ms=None):
+    # --- Anbaumotoren ---------------------------------------------------------
+    # Alle Motorbewegungen haben zwei Grenzen:
+    # timeout_ms: Höchstdauer der ganzen Bewegung.
+    # stall_ms:   So lange darf sich der Motor nicht messbar drehen
+    #             (MOTOR_STALL_PROGRESS_DEG), bevor die Bewegung als blockiert
+    #             endet. 0 schaltet die Prüfung ab.
+    # Endet eine Bewegung so, gibt die Methode False zurück und das Programm
+    # läuft weiter.
+
+    def _motor_travel_ms(self, motor, speed, travel):
+        """Schätzt die Fahrzeit eines Motors für einen Weg.
+
+        :param motor: Pybricks-Motor.
+        :param speed: Gewünschte Geschwindigkeit in Grad pro Sekunde.
+        :param travel: Weg in Grad.
+        :return: Fahrzeit in Millisekunden.
+        """
+        try:
+            speed_limit = motor.control.limits()[0]
+        except (AttributeError, OSError, TypeError):
+            speed_limit = abs(speed)
+        speed = max(1, min(abs(speed), speed_limit))
+        return abs(travel) * 1000 / speed
+
+    def _motor_watch_steps(self, motor, done, speed, timeout_ms, stall_ms, min_progress):
+        """Überwacht eine laufende Motorbewegung.
+
+        :return: ``"done"``, ``"stalled"`` oder ``"timeout"``.
+        :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
+        """
+        # Bei sehr langsamen Motoren genügt die halbe erwartete Strecke.
+        stall_progress = min(
+            config.MOTOR_STALL_PROGRESS_DEG,
+            abs(speed) * stall_ms / 2000,
+        )
+        try:
+            return (
+                yield from self._watch_steps(
+                    done,
+                    motor.angle,
+                    timeout_ms,
+                    min_progress,
+                    stall_ms,
+                    stall_progress,
+                )
+            )
+        except BaseException:
+            self.stop_attachment(motor)
+            raise
+
+    def motor_angle(
+        self,
+        motor,
+        speed,
+        angle,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
         """Bewegt einen Motor um einen relativen Winkel.
 
         :param motor: Zu bewegender Pybricks-Motor.
         :param speed: Motorgeschwindigkeit in Grad pro Sekunde.
         :param angle: Relativer Motorwinkel in Grad.
         :param then: Motorverhalten nach Abschluss der Bewegung.
-        :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :return: ``True`` nach erfolgreichem Abschluss.
+        :param timeout_ms: Maximale Dauer in Millisekunden. ``None`` nimmt die
+            erwartete Fahrzeit plus 2 s, mindestens ``MOTOR_TIMEOUT_MS``.
+        :param stall_ms: Zeit ohne Motordrehung bis zur Blockade. ``None``
+            nimmt ``MOTOR_STALL_MS``, 0 schaltet die Prüfung ab.
+        :return: ``True``, wenn der Motor am Ziel ist, sonst ``False``.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
         """
+        return self._run(
+            self._motor_angle_steps(motor, speed, angle, then, timeout_ms, stall_ms)
+        )
+
+    def _motor_angle_steps(self, motor, speed, angle, then, timeout_ms, stall_ms):
+        """Schritte von ``motor_angle``."""
         self.check_abort()
         self._telemetry_event("motor_angle", 0, speed, angle)
-        start_angle = motor.angle()
-        motor.run_angle(speed, angle, then=then, wait=False)
-        result = self._wait_for_motor(
-            motor,
-            "motor_angle",
-            timeout_ms,
-            start_angle,
-        )
-        self._telemetry_event("motor_angle", 1, speed, angle)
-        return result
+        if angle == 0 or speed == 0:
+            self._telemetry_event("motor_angle", 1, speed, angle)
+            return True
 
-    def motor_target(self, motor, speed, target, then=Stop.HOLD, timeout_ms=None):
+        if timeout_ms is None:
+            timeout_ms = max(
+                config.MOTOR_TIMEOUT_MS,
+                self._motor_travel_ms(motor, speed, angle) + 2000,
+            )
+        if stall_ms is None:
+            stall_ms = config.MOTOR_STALL_MS
+
+        # Pybricks: Das Vorzeichen der Geschwindigkeit dreht die Richtung um.
+        target = motor.angle() + (angle if speed > 0 else -angle)
+        motor.run_angle(speed, angle, then=then, wait=False)
+        outcome = yield from self._motor_watch_steps(
+            motor,
+            motor.done,
+            speed,
+            timeout_ms,
+            stall_ms,
+            config.MOTION_MIN_PROGRESS_DEG,
+        )
+
+        if (
+            outcome != "done"
+            and abs(motor.angle() - target) > config.MOTOR_TARGET_TOLERANCE_DEG
+        ):
+            self.stop_attachment(motor)
+            config.protokolliere("MOTOR_SKIPPED", "motor_angle", outcome,
+                  "angle", motor.angle(), "target", target)
+            self._telemetry_event("motor_angle", 2, speed, angle)
+            return False
+
+        # Am Ziel; ein noch feilender Regler hält von selbst.
+        self._telemetry_event("motor_angle", 1, speed, angle)
+        return True
+
+    def motor_target(
+        self,
+        motor,
+        speed,
+        target,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
         """Bewegt einen Motor auf einen absoluten Zielwinkel.
+
+        Fertig, sobald der Motor ``MOTOR_TARGET_TOLERANCE_DEG`` am Ziel ist.
 
         :param motor: Zu bewegender Pybricks-Motor.
         :param speed: Maximale Motorgeschwindigkeit in Grad pro Sekunde.
         :param target: Absoluter Motorzielwinkel in Grad.
         :param then: Motorverhalten nach Abschluss der Bewegung.
-        :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :return: ``True`` nach erfolgreichem Abschluss.
+        :param timeout_ms: Maximale Dauer in Millisekunden. ``None`` nimmt die
+            erwartete Fahrzeit plus ``MOTOR_TARGET_TIMEOUT_MS``.
+        :param stall_ms: Zeit ohne Motordrehung bis zur Blockade. ``None``
+            nimmt ``MOTOR_STALL_MS``, 0 schaltet die Prüfung ab.
+        :return: ``True``, wenn der Motor am Ziel ist, sonst ``False``.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
         """
+        return self._run(
+            self._motor_target_steps(motor, speed, target, then, timeout_ms, stall_ms)
+        )
+
+    def _motor_target_steps(self, motor, speed, target, then, timeout_ms, stall_ms):
+        """Schritte von ``motor_target``."""
         self.check_abort()
         self._telemetry_event("motor_target", 0, speed, target)
         if timeout_ms is None:
-            timeout_ms = config.MOTOR_TARGET_TIMEOUT_MS
+            timeout_ms = (
+                self._motor_travel_ms(motor, speed, target - motor.angle())
+                + config.MOTOR_TARGET_TIMEOUT_MS
+            )
+        if stall_ms is None:
+            stall_ms = config.MOTOR_STALL_MS
 
         motor.run_target(speed, target, then=then, wait=False)
-        timer = StopWatch()
-        result = True
-
-        try:
-            # Nicht auf motor.done() warten: Der Regler feilt noch Sekunden an
-            # den letzten Graden. Nah genug am Ziel reicht.
-            while abs(motor.angle() - target) > config.MOTOR_TARGET_TOLERANCE_DEG:
-                self.check_abort()
-                self._telemetry_tick()
-                if timer.time() >= timeout_ms:
-                    config.protokolliere("MOTOR_TIMEOUT_SKIPPED", "motor_target")
-                    result = False
-                    break
-                wait(config.MOTION_POLL_MS)
-        except ProgramAborted:
-            self.stop_attachment(motor)
-            raise
+        # Nicht auf motor.done() warten: Der Regler feilt noch Sekunden an
+        # den letzten Graden. Nah genug am Ziel reicht.
+        outcome = yield from self._motor_watch_steps(
+            motor,
+            lambda: abs(motor.angle() - target) <= config.MOTOR_TARGET_TOLERANCE_DEG,
+            speed,
+            timeout_ms,
+            stall_ms,
+            0,
+        )
+        if outcome != "done":
+            config.protokolliere("MOTOR_SKIPPED", "motor_target", outcome,
+                  "angle", motor.angle(), "target", target)
 
         if then == Stop.HOLD:
             motor.hold()
@@ -1241,76 +1411,62 @@ class Robot:
             motor.brake()
         else:
             motor.stop()
-        self._telemetry_event("motor_target", 1, speed, target)
-        return result
+        self._telemetry_event("motor_target", 1 if outcome == "done" else 2, speed, target)
+        return outcome == "done"
 
-    def motor_time(self, motor, speed, time, then=Stop.HOLD, timeout_ms=None):
+    def motor_time(
+        self,
+        motor,
+        speed,
+        time,
+        then=Stop.HOLD,
+        timeout_ms=None,
+        stall_ms=None,
+    ):
         """Lässt einen Motor für eine festgelegte Dauer laufen.
 
         :param motor: Zu bewegender Pybricks-Motor.
         :param speed: Motorgeschwindigkeit in Grad pro Sekunde.
         :param time: Laufzeit in Millisekunden.
         :param then: Motorverhalten nach Abschluss der Bewegung.
-        :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :return: ``True`` nach erfolgreichem Abschluss.
+        :param timeout_ms: Maximale Dauer in Millisekunden. ``None`` nimmt
+            ``time`` plus 2 s, mindestens ``MOTOR_TIMEOUT_MS``.
+        :param stall_ms: Zeit ohne Motordrehung bis zur Blockade. ``None`` oder
+            0 schaltet die Prüfung ab, damit der Motor gegen einen Anschlag
+            drücken darf.
+        :return: ``True`` nach Ablauf der Laufzeit, sonst ``False``.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
         """
+        return self._run(
+            self._motor_time_steps(motor, speed, time, then, timeout_ms, stall_ms)
+        )
+
+    def _motor_time_steps(self, motor, speed, time, then, timeout_ms, stall_ms):
+        """Schritte von ``motor_time``."""
         self.check_abort()
         self._telemetry_event("motor_time", 0, speed, time)
-        start_angle = motor.angle()
-        motor.run_time(speed, time, then=then, wait=False)
-
         if timeout_ms is None:
             timeout_ms = max(config.MOTOR_TIMEOUT_MS, time + 2000)
+        if stall_ms is None:
+            stall_ms = 0
 
-        result = self._wait_for_motor(
+        motor.run_time(speed, time, then=then, wait=False)
+        outcome = yield from self._motor_watch_steps(
             motor,
-            "motor_time",
+            motor.done,
+            speed,
             timeout_ms,
-            start_angle,
+            stall_ms,
+            config.MOTION_MIN_PROGRESS_DEG,
         )
-        self._telemetry_event("motor_time", 1, speed, time)
-        return result
 
-    def _wait_for_motor(self, motor, action_name, timeout_ms, start_angle=None):
-        """Wartet überwacht auf den Abschluss einer Motorbewegung.
-
-        :param motor: Überwachter Pybricks-Motor.
-        :param action_name: Bewegungsname für Fehlermeldungen.
-        :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :param start_angle: Optionaler Startwinkel zur Fortschrittsmessung.
-        :return: ``True`` nach erfolgreichem Abschluss.
-        :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn das Zeitlimit überschritten wird.
-        """
-        if timeout_ms is None:
-            timeout_ms = config.MOTOR_TIMEOUT_MS
-
-        try:
-            self._wait_until_done(
-                motor.done,
-                timeout_ms,
-                action_name,
-                progress=(
-                    None
-                    if start_angle is None
-                    else lambda: abs(motor.angle() - start_angle)
-                ),
-                min_progress=(
-                    0
-                    if start_angle is None
-                    else config.MOTION_MIN_PROGRESS_DEG
-                ),
-            )
-        except ProgramAborted:
+        if outcome != "done":
             self.stop_attachment(motor)
-            raise
-        except MotionTimeout as error:
-            self.stop_attachment(motor)
-            config.protokolliere("MOTOR_TIMEOUT_SKIPPED", action_name, str(error))
+            config.protokolliere("MOTOR_SKIPPED", "motor_time", outcome)
+            self._telemetry_event("motor_time", 2, speed, time)
             return False
 
+        self._telemetry_event("motor_time", 1, speed, time)
         return True
 
     def motor_until_stalled(
@@ -1319,6 +1475,7 @@ class Robot:
         speed=300,
         then=Stop.COAST,
         timeout_ms=None,
+        stall_ms=None,
     ):
         """Bewegt einen Motor bis zur Blockade oder zum Zeitlimit.
 
@@ -1326,14 +1483,23 @@ class Robot:
         :param speed: Motorgeschwindigkeit in Grad pro Sekunde.
         :param then: Motorverhalten nach erkannter Blockade.
         :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :return: Motorwinkel beim erkannten Stillstand.
+        :param stall_ms: Prüffenster: Dreht sich der Motor in dieser Zeit
+            weniger als ``STALL_MIN_PROGRESS_DEG`` bzw.
+            ``STALL_MIN_PROGRESS_RATIO`` der erwarteten Strecke, gilt er als
+            blockiert. ``None`` nimmt ``STALL_PROGRESS_WINDOW_MS``.
+        :return: Motorwinkel beim erkannten Stillstand oder ``None``, wenn das
+            Zeitlimit ohne Blockade abläuft; das Programm läuft weiter.
         :raises ValueError: Wenn ``speed`` gleich null ist.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
-        :raises MotionTimeout: Wenn keine Blockade innerhalb des Zeitlimits erkannt wird.
         """
         if speed == 0:
             raise ValueError("motor_until_stalled needs a non-zero speed")
+        return self._run(
+            self._motor_until_stalled_steps(motor, speed, then, timeout_ms, stall_ms)
+        )
 
+    def _motor_until_stalled_steps(self, motor, speed, then, timeout_ms, stall_ms):
+        """Schritte von ``motor_until_stalled``."""
         self.check_abort()
         self._telemetry_event("motor_until_stalled", 0, speed)
         self.stop_attachment(motor)
@@ -1343,7 +1509,8 @@ class Robot:
         progress_window_angle = motor.angle()
         direction = 1 if speed > 0 else -1
         timeout_ms = config.STALL_TIMEOUT_MS if timeout_ms is None else timeout_ms
-        expected_progress = abs(speed) * config.STALL_PROGRESS_WINDOW_MS / 1000
+        window_ms = config.STALL_PROGRESS_WINDOW_MS if stall_ms is None else stall_ms
+        expected_progress = abs(speed) * window_ms / 1000
         minimum_progress = max(
             config.STALL_MIN_PROGRESS_DEG,
             expected_progress * config.STALL_MIN_PROGRESS_RATIO,
@@ -1362,7 +1529,7 @@ class Robot:
                     stall_reason = "pybricks"
                     break
 
-                if now - progress_window_started >= config.STALL_PROGRESS_WINDOW_MS:
+                if now - progress_window_started >= window_ms:
                     progress = (motor.angle() - progress_window_angle) * direction
 
                     if progress < minimum_progress:
@@ -1373,10 +1540,13 @@ class Robot:
                     progress_window_angle = motor.angle()
 
                 if now >= timeout_ms:
-                    raise MotionTimeout("motor_until_stalled timed out")
+                    self.stop_attachment(motor)
+                    config.protokolliere("MOTOR_SKIPPED", "motor_until_stalled", "timeout")
+                    self._telemetry_event("motor_until_stalled", 2, speed)
+                    return None
 
-                wait(config.MOTION_POLL_MS)
-        except (ProgramAborted, MotionTimeout):
+                yield config.MOTION_POLL_MS
+        except BaseException:
             self.stop_attachment(motor)
             raise
 
@@ -1390,3 +1560,14 @@ class Robot:
         config.protokolliere("MOTOR_STALLED", stall_reason, motor.angle())
         self._telemetry_event("motor_until_stalled", 1, speed, motor.angle())
         return motor.angle()
+
+
+def _check_arc_target(angle, distance):
+    """Prüft, dass ein Kreisbogen genau ein Ziel hat.
+
+    :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde.
+    """
+    if angle is None and distance is None:
+        raise ValueError("arc needs angle or distance")
+    if angle is not None and distance is not None:
+        raise ValueError("arc accepts angle or distance, not both")

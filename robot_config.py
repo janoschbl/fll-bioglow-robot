@@ -32,7 +32,18 @@ MOTION_MIN_PROGRESS_MM = 2
 DRIVE_TIMEOUT_MS = 20000
 MOTOR_TIMEOUT_MS = 10000
 MOTOR_TARGET_TOLERANCE_DEG = 6
+# motor_target: Zeitreserve zusätzlich zur erwarteten Fahrzeit.
 MOTOR_TARGET_TIMEOUT_MS = 1000
+
+# Blockade-Erkennung (stall_ms in den Methoden überschreibt den Standard):
+# Dreht sich ein Anbaumotor so lange nicht um MOTOR_STALL_PROGRESS_DEG, endet
+# die Bewegung mit False und das Programm läuft weiter. Gilt für motor_angle
+# und motor_target; bei motor_time ist sie nur mit stall_ms aktiv.
+MOTOR_STALL_MS = 300
+MOTOR_STALL_PROGRESS_DEG = 2
+# Dasselbe für arc, gemessen am äußeren Rad (Radgrad).
+DRIVE_STALL_MS = 600
+DRIVE_STALL_PROGRESS_DEG = 3
 
 STRAIGHT_BRAKE_REACTION_MS = 20
 STRAIGHT_MIN_BRAKE_LEAD_MM = 3
@@ -67,6 +78,7 @@ SMOOTH_TURN_STALL_MS = 600       # Zeit ohne messbaren Drehfortschritt
 SMOOTH_TURN_STALL_PROGRESS_DEG = 0.5
 SMOOTH_TURN_DEBUG = True
 
+# motor_until_stalled: STALL_PROGRESS_WINDOW_MS ist der Standard für stall_ms.
 STALL_TIMEOUT_MS = 6000
 STALL_PROGRESS_WINDOW_MS = 400
 STALL_MIN_PROGRESS_DEG = 3
