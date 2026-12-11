@@ -13,14 +13,15 @@ PROGRAM_POSITIONS = [
 
 DEBUG_POSITIONS = [
     (0, 3),
+    (2, 3),
     (4, 3),
     (0, 4),
     (4, 4),
 ]
 
-INDICATOR_POS = (2, 3)
+INDICATOR_POS = (2, 4)
 PROGRAM_BRIGHTNESS = 45
-DEBUG_BRIGHTNESS = [45, 45, 75, 75]
+DEBUG_BRIGHTNESS = [45, 45, 45, 75, 75]
 
 
 class Menu:
@@ -34,7 +35,7 @@ class Menu:
 
         self.running_program = None
         self.previous_buttons = set()
-        self.active_debug_motor = None
+        self.active_debug_motors = []
         self.selected_menu_index = -1
 
         self.watch = StopWatch()
@@ -79,7 +80,17 @@ class Menu:
         entry = {
             "name": name,
             "type": "motor_debug",
-            "motor": motor,
+            "motors": [(motor, 1)],
+            "direction": direction,
+        }
+        self._register_entry(self.debug_slots, entry, index, "Debug")
+
+    def register_motor_pair_debug(self, left_motor, right_motor, direction=1, index=None, name="Both Motors"):
+        # Links im Uhrzeigersinn, rechts dagegen; die Taste kehrt beide um.
+        entry = {
+            "name": name,
+            "type": "motor_debug",
+            "motors": [(left_motor, 1), (right_motor, -1)],
             "direction": direction,
         }
         self._register_entry(self.debug_slots, entry, index, "Debug")
@@ -183,9 +194,9 @@ class Menu:
         wait(100)
 
     def stop_active_debug_motor(self):
-        if self.active_debug_motor is not None:
-            self.robot.stop_attachment(self.active_debug_motor)
-            self.active_debug_motor = None
+        for motor in self.active_debug_motors:
+            self.robot.stop_attachment(motor)
+        self.active_debug_motors = []
 
     def update_debug_motor(self, selected_entry):
         if selected_entry is None or selected_entry["type"] != "motor_debug":
@@ -195,7 +206,7 @@ class Menu:
             self.stop_active_debug_motor()
             return
 
-        motor = selected_entry["motor"]
+        motors = selected_entry["motors"]
         direction = selected_entry["direction"]
 
         try:
@@ -213,15 +224,17 @@ class Menu:
                 config.protokolliere("FORCE_SENSOR_ERROR", str(error))
                 speed = 200
 
-            if self.active_debug_motor is not None and self.active_debug_motor is not motor:
+            if self.active_debug_motors != [motor for motor, _ in motors]:
                 self.stop_active_debug_motor()
 
-            motor.run(speed * direction)
-            self.active_debug_motor = motor
-        elif self.active_debug_motor is motor:
+            for motor, sign in motors:
+                motor.run(speed * direction * sign)
+            self.active_debug_motors = [motor for motor, _ in motors]
+        elif self.active_debug_motors:
             self.stop_active_debug_motor()
         else:
-            self.robot.stop_attachment(motor)
+            for motor, _ in motors:
+                self.robot.stop_attachment(motor)
 
     def run_selected_program(self, entry):
         self.stop_active_debug_motor()

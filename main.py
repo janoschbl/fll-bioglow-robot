@@ -64,9 +64,10 @@ def main():
     programs.load(menu.program, robot)
 
     menu.register_motor_debug(left_motor, direction=1, index=1, name="Left Motor")
-    menu.register_motor_debug(right_motor, direction=1, index=2, name="Right Motor")
-    menu.register_motor_debug(left_drive_motor, direction=1, index=3, name="Left Drive")
-    menu.register_motor_debug(right_drive_motor, direction=1, index=4, name="Right Drive")
+    menu.register_motor_pair_debug(left_motor, right_motor, direction=1, index=2, name="Both Motors")
+    menu.register_motor_debug(right_motor, direction=1, index=3, name="Right Motor")
+    menu.register_motor_debug(left_drive_motor, direction=1, index=4, name="Left Drive")
+    menu.register_motor_debug(right_drive_motor, direction=1, index=5, name="Right Drive")
 
     menu.run()
 
