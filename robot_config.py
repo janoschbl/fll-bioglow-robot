@@ -99,3 +99,20 @@ TELEMETRY_BUFFER_BYTES = 80000
 def protokolliere(*werte, **optionen):
     if CONSOLE_OUTPUT:
         print(*werte, **optionen)
+
+# Kreisbogen (arc) in einem Zug, gerechnet am äußeren Rad. Startwerte aus der
+# Simulation mit den Drohnenfiech-Runs; auf der Matte nachprüfen (ARC_DONE).
+ARC_MAX_RATE = 160               # Grad pro Sekunde Richtungsänderung
+ARC_MAX_OUTER_SPEED = 420        # mm/s am äußeren Rad
+ARC_MIN_OUTER_SPEED = 25         # mm/s, langsamste zuverlässige Fahrt am Ende
+ARC_DECEL = 1000                 # mm/s² am äußeren Rad zum Abbremsen
+ARC_BRAKE_DECEL_DEG = 2100      # Grad/s², passives Bremsen der Drehung (Winkelziel)
+ARC_BRAKE_DECEL_MM = 1500        # mm/s², passives Bremsen der Fahrt (Streckenziel)
+ARC_STOP_DELAY_MS = 20
+ARC_STOP_OFFSET_DEG = 0.35
+ARC_STOP_OFFSET_MM = 0.5
+ARC_SHAPE_GAIN = 8.0             # 1/s: Drehung und Strecke halten sich gegenseitig auf dem Kreis
+ARC_ACCEPT_MM = 0.5
+ARC_STALL_PROGRESS_DEG = 0.5
+ARC_STOP_SPEED_MM_S = 10
+ARC_SETTLE_MS = 90

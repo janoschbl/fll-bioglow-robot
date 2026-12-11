@@ -403,7 +403,7 @@ class Robot:
         :return: Aufgabenbeschreibung für ``multitask``.
         :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde.
         """
-        _check_arc_target(angle, distance)
+        _check_arc_target(angle, distance, radius)
         return (
             "drive",
             None,
@@ -1149,67 +1149,200 @@ class Robot:
         timeout_ms=None,
         stall_ms=None,
     ):
-        """Fährt einen Kreisbogen mit Winkel- oder Streckenziel.
+        """Fährt einen Kreisbogen mit Winkel- oder Streckenziel in einem Zug.
 
-        :param radius: Kurvenradius in Millimetern.
-        :param angle: Optionaler relativer Bogenwinkel in Grad.
+        Wie ``turn``: Die Fahrt wird über den Gyro geregelt, vor dem Ziel
+        langsamer und bremst einmal, ohne langsam nachzukorrigieren. Die
+        Vorwärtsfahrt folgt dabei dem gemessenen Drehfortschritt, damit der
+        Roboter auch bei Radschlupf auf dem Kreis bleibt.
+
+        :param radius: Kurvenradius in Millimetern; negativ dreht nach links,
+            0 dreht mit ``angle`` auf der Stelle wie ``turn``.
+        :param angle: Optionaler relativer Bogenwinkel in Grad; negativ fährt rückwärts.
         :param distance: Optionale relative Bogenstrecke in Millimetern.
-        :param then: Motorverhalten nach Abschluss der Bewegung.
+        :param then: ``Stop.COAST`` lässt die Räder nach dem Halt frei laufen,
+            sonst bleibt der Roboter gebremst stehen.
         :param timeout_ms: Maximale Dauer in Millisekunden oder ``None``.
-        :param stall_ms: So lange darf sich kein Rad drehen, bevor der Bogen
-            als blockiert endet. ``None`` nimmt ``DRIVE_STALL_MS``, 0 schaltet
-            die Prüfung ab.
+        :param stall_ms: So lange darf der Bogen keinen Fortschritt machen,
+            bevor er als blockiert endet. ``None`` nimmt ``DRIVE_STALL_MS``, 0
+            schaltet die Prüfung ab.
         :return: ``True`` nach erfolgreichem Abschluss, ``False`` bei Zeitlimit
             oder Blockade; das Programm läuft weiter.
-        :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde.
+        :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde
+            oder der Radius 0 mit ``distance`` kommt.
         :raises ProgramAborted: Wenn der Benutzer den Lauf abbricht.
         """
-        _check_arc_target(angle, distance)
+        _check_arc_target(angle, distance, radius)
         return self._run(
             self._arc_steps(radius, angle, distance, then, timeout_ms, stall_ms)
         )
 
     def _arc_steps(self, radius, angle, distance, then, timeout_ms, stall_ms):
         """Schritte von ``arc``."""
-        self.check_abort()
-        self._telemetry_event("arc", 0, radius, angle if angle is not None else distance)
-        self.stop_drive()
-        left = self.left_drive_motor
-        right = self.right_drive_motor
-        left_start = left.angle()
-        right_start = right.angle()
+        if stall_ms is None:
+            stall_ms = config.DRIVE_STALL_MS
+        try:
+            return (
+                yield from self._arc_one_pass_steps(
+                    radius, angle, distance, then, timeout_ms, stall_ms
+                )
+            )
+        except MotionTimeout as error:
+            self.stop_drive()
+            config.protokolliere("ARC_SKIPPED", str(error))
+            return False
 
-        if angle is not None:
-            self.drive_base.arc(radius, angle=angle, then=then, wait=False)
+    def _arc_one_pass_steps(self, radius, angle, distance, then, timeout_ms, stall_ms):
+        """Fährt den Bogen einmal mit Gyro-Rückmeldung und gemeinsamem Profil.
+
+        Gerechnet wird in Bogengrad: Bei einem Winkelziel misst der Gyro den
+        Fortschritt, bei einem Streckenziel die Räder. Die andere Größe folgt
+        über ``ARC_SHAPE_GAIN``, damit Strecke und Drehung zusammenpassen.
+        """
+        self.check_abort()
+        self.drive_base.brake()
+        target_value = angle if angle is not None else distance
+        if radius == 0:
+            # Radius 0 ist eine Drehung auf der Stelle.
+            return (yield from self._turn_steps(angle, then, timeout_ms, False, True, stall_ms))
+        self._telemetry_event("arc", 0, radius, target_value)
+
+        r = abs(radius)
+        forward = 1 if target_value > 0 else -1
+        # Pybricks: positiver Radius dreht vorwärts im Uhrzeigersinn
+        turn_sign = forward if radius > 0 else -forward
+        mm_per_deg = r * STRAIGHT_DEG2RAD
+        outer_mm_per_deg = (r + config.AXLE_TRACK_MM / 2) * STRAIGHT_DEG2RAD
+        by_angle = angle is not None
+        sweep = abs(angle) if by_angle else abs(distance) / mm_per_deg
+        if sweep * outer_mm_per_deg <= config.ARC_ACCEPT_MM:
+            self._telemetry_event("arc", 1, radius)
+            return True
+
+        settings = self.drive_base.settings()
+        max_rate = min(
+            config.ARC_MAX_RATE,
+            config.ARC_MAX_OUTER_SPEED / outer_mm_per_deg,
+            settings[0] / mm_per_deg,
+        )
+        min_rate = config.ARC_MIN_OUTER_SPEED / outer_mm_per_deg
+        # Hochlaufen innerhalb der Grenzen der DriveBase, damit beide Achsen
+        # gemeinsam beschleunigen und der Bogen schon am Anfang stimmt.
+        accel = 0.9 * min(settings[3], settings[1] / mm_per_deg)
+        decel = config.ARC_DECEL / outer_mm_per_deg
+        # Bremsweg in Bogengrad: beim Winkelziel bremst die Drehung (wie turn),
+        # beim Streckenziel die Vorwärtsfahrt.
+        if by_angle:
+            brake_decel = config.ARC_BRAKE_DECEL_DEG
+            stop_offset = config.ARC_STOP_OFFSET_DEG
         else:
-            self.drive_base.arc(radius, distance=distance, then=then, wait=False)
+            brake_decel = config.ARC_BRAKE_DECEL_MM / mm_per_deg
+            stop_offset = config.ARC_STOP_OFFSET_MM / mm_per_deg
+
+        start_heading = self.drive_base.angle()
+        start_distance = self.drive_base.distance()
+        limit_ms = config.DRIVE_TIMEOUT_MS if timeout_ms is None else timeout_ms
+        timer = StopWatch()
+        last_ms = 0
+        command_rate = 0
+        last_progress = 0
+        last_progress_ms = 0
 
         try:
-            # Das äußere Rad dreht sich bei jedem Bogen; daran wird Fortschritt gemessen.
-            outcome = yield from self._watch_steps(
-                self.drive_base.done,
-                lambda: max(
-                    abs(left.angle() - left_start),
-                    abs(right.angle() - right_start),
-                ),
-                config.DRIVE_TIMEOUT_MS if timeout_ms is None else timeout_ms,
-                config.MOTION_MIN_PROGRESS_DEG,
-                config.DRIVE_STALL_MS if stall_ms is None else stall_ms,
-                config.DRIVE_STALL_PROGRESS_DEG,
-            )
+            while True:
+                self.check_abort()
+                self._telemetry_tick()
+                now = timer.time()
+                state = self.drive_base.state()
+                turned = (state[2] - start_heading) * turn_sign
+                driven = (state[0] - start_distance) * forward / mm_per_deg
+                if by_angle:
+                    progress = turned
+                    rate = max(0, state[3] * turn_sign)
+                else:
+                    progress = driven
+                    rate = max(0, state[1] * forward / mm_per_deg)
+                remaining = sweep - progress
+
+                if max(turned, driven) - last_progress >= config.ARC_STALL_PROGRESS_DEG:
+                    last_progress = max(turned, driven)
+                    last_progress_ms = now
+
+                # Reaktionsweg und Bremsweg aus der gemessenen Rate schätzen.
+                stop_lead = (stop_offset
+                             + rate * config.ARC_STOP_DELAY_MS / 1000
+                             + rate * rate / (2 * brake_decel))
+                if remaining <= stop_lead:
+                    yield from self._drive_settle_steps(then)
+                    state = self.drive_base.state()
+                    final_turned = (state[2] - start_heading) * turn_sign
+                    final_driven = (state[0] - start_distance) * forward / mm_per_deg
+                    final = final_turned if by_angle else final_driven
+                    config.protokolliere(
+                        "ARC_DONE", "ms", timer.time(),
+                        "sweep", sweep, "final", final, "error", sweep - final,
+                        "shape_mm", (final_turned - final_driven) * mm_per_deg,
+                        "stop_rate", rate, "brake_travel", final - progress,
+                        "brake_lead", stop_lead,
+                    )
+                    self._telemetry_event("arc", 1, radius)
+                    return True
+
+                if now >= limit_ms:
+                    raise MotionTimeout("arc timed out")
+                if stall_ms and now - last_progress_ms >= stall_ms:
+                    raise MotionTimeout("arc made no progress")
+
+                approach = remaining - stop_lead
+                profile_rate = (2 * decel * approach) ** 0.5
+                command_rate = min(
+                    max_rate,
+                    command_rate + accel * (now - last_ms) / 1000,
+                    max(min_rate, profile_rate),
+                )
+                last_ms = now
+                # Drehung und Strecke ziehen sich gegenseitig auf den Kreis:
+                # Wer vorauseilt, wird langsamer oder wartet, wer hängt, holt auf.
+                middle = (turned + driven) / 2
+                turn_rate = _sclamp(
+                    command_rate + config.ARC_SHAPE_GAIN * (middle - turned),
+                    0, 2 * command_rate,
+                )
+                speed = _sclamp(
+                    command_rate + config.ARC_SHAPE_GAIN * (middle - driven),
+                    0, 2 * command_rate,
+                ) * mm_per_deg
+                self.drive_base.drive(forward * speed, turn_sign * turn_rate)
+                yield config.MOTION_POLL_MS
         except BaseException:
-            self.stop_drive()
+            self.drive_base.brake()
             self._telemetry_event("arc", 2, radius)
             raise
 
-        if outcome != "done":
-            self.stop_drive()
-            self._telemetry_event("arc", 2, radius)
-            config.protokolliere("ARC_SKIPPED", outcome)
-            return False
-
-        self._telemetry_event("arc", 1, radius)
-        return True
+    def _drive_settle_steps(self, then):
+        """Bremst und wartet, bis die Fahrbasis wirklich steht."""
+        self.drive_base.brake()
+        yield from self._pause_steps(config.ARC_SETTLE_MS)
+        settle_timer = StopWatch()
+        stable_since = None
+        while True:
+            self.check_abort()
+            self._telemetry_tick()
+            settle_now = settle_timer.time()
+            state = self.drive_base.state()
+            if (abs(state[3]) <= config.SMOOTH_TURN_STOP_RATE_DEG_S
+                    and abs(state[1]) <= config.ARC_STOP_SPEED_MM_S):
+                if stable_since is None:
+                    stable_since = settle_now
+                elif settle_now - stable_since >= config.SMOOTH_TURN_STOP_STABLE_MS:
+                    break
+            else:
+                stable_since = None
+            if settle_now >= config.SMOOTH_TURN_SETTLE_TIMEOUT_MS:
+                raise MotionTimeout("arc did not settle after braking")
+            yield config.MOTION_POLL_MS
+        if then == Stop.COAST:
+            self.drive_base.stop()
 
     def drive(self, speed, turn_rate=0):
         """Fährt kontinuierlich bis zum Programmabbruch.
@@ -1562,11 +1695,14 @@ class Robot:
         return motor.angle()
 
 
-def _check_arc_target(angle, distance):
-    """Prüft, dass ein Kreisbogen genau ein Ziel hat.
+def _check_arc_target(angle, distance, radius=None):
+    """Prüft, dass ein Kreisbogen einen Radius und genau ein Ziel hat.
 
-    :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde.
+    :raises ValueError: Wenn kein oder mehr als ein Ziel angegeben wurde
+        oder der Radius 0 mit ``distance`` kommt.
     """
+    if radius == 0 and distance is not None:
+        raise ValueError("arc with radius 0 needs angle")
     if angle is None and distance is None:
         raise ValueError("arc needs angle or distance")
     if angle is not None and distance is not None:
