@@ -22,12 +22,28 @@ INDICATOR_POS = (2, 3)
 PROGRAM_BRIGHTNESS = 45
 DEBUG_BRIGHTNESS = [45, 45, 75, 75]
 
+# Zwei Kraftsensoren: Zeile 3 = Anbaumotoren, Zeile 4 = Fahrmotoren. Links
+# und rechts in der Zeile zeigen die Richtung der Seite (hell = vorwärts,
+# dunkel = rückwärts), Spalte 1 und 3 blinken, solange die Seite läuft.
+DUAL_ROWS = {"attachment": 3, "drive": 4}
+DUAL_FORWARD_LIGHT = 100
+DUAL_REVERSE_LIGHT = 25
+# Doppeltipp auf einen Sensor dreht die Richtung dieser Seite um.
+TAP_MAX_MS = 220
+DOUBLE_TAP_MS = 450
+
 
 class Menu:
-    def __init__(self, hub, robot, force_sensor=None):
+    def __init__(self, hub, robot, force_sensor=None, left_force_sensor=None):
         self.hub = hub
         self.robot = robot
         self.force_sensor = force_sensor
+        self.left_force_sensor = left_force_sensor
+        # Je Seite: Startzeit des Drucks, Zeit des letzten Tipps, laufender Motor.
+        self.dual_state = {
+            "left": {"pressed_at": None, "last_tap": None, "motor": None},
+            "right": {"pressed_at": None, "last_tap": None, "motor": None},
+        }
 
         self.program_slots = [None] * len(PROGRAM_POSITIONS)
         self.debug_slots = [None] * len(DEBUG_POSITIONS)
@@ -83,6 +99,27 @@ class Menu:
             "direction": direction,
         }
         self._register_entry(self.debug_slots, entry, index, "Debug")
+
+    def register_dual_debug(self, kind, left_motor, right_motor, name=None):
+        """Ein Motorpaar für zwei Kraftsensoren: E steuert links, F rechts.
+
+        Mittlere Taste wechselt zwischen Anbau- und Fahrmotoren, Doppeltipp
+        auf einen Sensor dreht die Richtung dieser Seite um.
+        """
+        entry = {
+            "name": name if name else kind,
+            "type": "dual_debug",
+            "kind": kind,
+            "motors": {"left": left_motor, "right": right_motor},
+            "directions": {"left": 1, "right": 1},
+            # Für den Richtungs-Indikator der Einzelansicht.
+            "direction": 1,
+        }
+        slot = 1 if kind == "attachment" else 3
+        self._register_entry(self.debug_slots, entry, slot, "Debug")
+
+    def dual_mode(self):
+        return self.force_sensor is not None and self.left_force_sensor is not None
 
     def build_entries(self):
         entries = []
@@ -148,11 +185,31 @@ class Menu:
                 light = 100
             self.px(x, y, light)
 
+        if selected and selected["entry"]["type"] == "dual_debug":
+            self.write_dual_display(selected["entry"])
+            return
+
         indicator = 20
         if selected and selected["group"] == "debug":
             indicator = 80 if selected["entry"]["direction"] == 1 else 40
 
         self.px(INDICATOR_POS[0], INDICATOR_POS[1], indicator)
+
+    def write_dual_display(self, entry):
+        # Zeile des anderen Paars bleibt gedimmt sichtbar, damit man sieht,
+        # wohin die mittlere Taste wechselt.
+        for kind, y in DUAL_ROWS.items():
+            if kind != entry["kind"]:
+                self.px(0, y, 15)
+                self.px(4, y, 15)
+
+        y = DUAL_ROWS[entry["kind"]]
+        blink = (self.watch.time() // 120) % 2 == 0
+        for side, x, marker in (("left", 0, 1), ("right", 4, 3)):
+            forward = entry["directions"][side] == 1
+            self.px(x, y, DUAL_FORWARD_LIGHT if forward else DUAL_REVERSE_LIGHT)
+            running = self.dual_state[side]["motor"] is not None
+            self.px(marker, y, 60 if running and blink else 0)
 
     def initial_animation(self):
         size = 5
@@ -187,7 +244,76 @@ class Menu:
             self.robot.stop_attachment(self.active_debug_motor)
             self.active_debug_motor = None
 
+    def _speed_from(self, sensor):
+        try:
+            force = max(0, min(10, sensor.force()))
+            return 100 + int(force * force * 9)
+        except Exception as error:
+            config.protokolliere("FORCE_SENSOR_ERROR", str(error))
+            return 200
+
+    def stop_dual_motors(self):
+        for state in self.dual_state.values():
+            if state["motor"] is not None:
+                self.robot.stop_attachment(state["motor"])
+                state["motor"] = None
+            state["pressed_at"] = None
+
+    def update_dual_motors(self, entry):
+        now = self.watch.time()
+        sensors = {"left": self.left_force_sensor, "right": self.force_sensor}
+
+        for side, sensor in sensors.items():
+            state = self.dual_state[side]
+            motor = entry["motors"][side]
+
+            try:
+                pressed = sensor.pressed()
+            except Exception as error:
+                config.protokolliere("FORCE_SENSOR_ERROR", side, str(error))
+                pressed = False
+
+            if pressed:
+                if state["pressed_at"] is None:
+                    state["pressed_at"] = now
+                if state["motor"] is not None and state["motor"] is not motor:
+                    self.robot.stop_attachment(state["motor"])
+                motor.run(self._speed_from(sensor) * entry["directions"][side])
+                state["motor"] = motor
+                continue
+
+            if state["pressed_at"] is not None:
+                if now - state["pressed_at"] <= TAP_MAX_MS:
+                    if state["last_tap"] is not None and now - state["last_tap"] <= DOUBLE_TAP_MS:
+                        entry["directions"][side] *= -1
+                        state["last_tap"] = None
+                        config.protokolliere("DUAL_DIRECTION", entry["kind"], side, entry["directions"][side])
+                    else:
+                        state["last_tap"] = now
+                else:
+                    state["last_tap"] = None
+                state["pressed_at"] = None
+
+            if state["motor"] is not None:
+                self.robot.stop_attachment(state["motor"])
+                state["motor"] = None
+
+    def switch_dual_pair(self, entries):
+        current = entries[self.selected_menu_index]["entry"]
+        for index, item in enumerate(entries):
+            entry = item["entry"]
+            if entry["type"] == "dual_debug" and entry is not current:
+                self.stop_dual_motors()
+                self.selected_menu_index = index
+                return
+
     def update_debug_motor(self, selected_entry):
+        if selected_entry is not None and selected_entry["type"] == "dual_debug":
+            self.stop_active_debug_motor()
+            self.update_dual_motors(selected_entry)
+            return
+        self.stop_dual_motors()
+
         if selected_entry is None or selected_entry["type"] != "motor_debug":
             self.stop_active_debug_motor()
             return
@@ -225,6 +351,7 @@ class Menu:
 
     def run_selected_program(self, entry):
         self.stop_active_debug_motor()
+        self.stop_dual_motors()
         self.robot.emergency_stop()
         self.robot.reset_drivebase_settings()
 
@@ -291,6 +418,8 @@ class Menu:
                         self.run_selected_program(selected)
                         self.selected_menu_index = self.next_program_index(self.selected_menu_index)
                         buttons = set(self.hub.buttons.pressed())
+                    elif selected["type"] == "dual_debug":
+                        self.switch_dual_pair(entries)
                     else:
                         selected["direction"] *= -1
 
@@ -299,6 +428,7 @@ class Menu:
                 self.update_debug_motor(selected)
             else:
                 self.stop_active_debug_motor()
+                self.stop_dual_motors()
 
             self.write_display()
             self.previous_buttons = buttons

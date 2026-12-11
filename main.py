@@ -10,11 +10,11 @@ from robot import Robot
 from telemetry import Telemetry
 
 
-def create_force_sensor():
+def create_force_sensor(port):
     try:
-        return ForceSensor(config.FORCE_SENSOR_PORT)
+        return ForceSensor(port)
     except OSError:
-        config.protokolliere("FORCE_SENSOR_UNAVAILABLE port", config.FORCE_SENSOR_PORT)
+        config.protokolliere("FORCE_SENSOR_UNAVAILABLE port", port)
         return None
 
 
@@ -51,7 +51,12 @@ def main():
     )
     robot.reset_drivebase_settings()
 
-    force_sensor = create_force_sensor()
+    # F steuert die rechten Motoren, E die linken. Ist nur einer da,
+    # bleibt es beim bisherigen Einzel-Debug mit diesem Sensor.
+    force_sensor = create_force_sensor(config.FORCE_SENSOR_PORT)
+    left_force_sensor = create_force_sensor(config.LEFT_FORCE_SENSOR_PORT)
+    if force_sensor is None and left_force_sensor is not None:
+        force_sensor, left_force_sensor = left_force_sensor, None
     # Aufgezeichnet wird erst nach robot.start_telemetry() im Programm.
     telemetry = Telemetry(
         hub,
@@ -60,13 +65,17 @@ def main():
         force_sensor,
     )
     robot.set_telemetry(telemetry)
-    menu = Menu(hub, robot, force_sensor)
+    menu = Menu(hub, robot, force_sensor, left_force_sensor)
     programs.load(menu.program, robot)
 
-    menu.register_motor_debug(left_motor, direction=1, index=1, name="Left Motor")
-    menu.register_motor_debug(right_motor, direction=1, index=2, name="Right Motor")
-    menu.register_motor_debug(left_drive_motor, direction=1, index=3, name="Left Drive")
-    menu.register_motor_debug(right_drive_motor, direction=1, index=4, name="Right Drive")
+    if menu.dual_mode():
+        menu.register_dual_debug("attachment", left_motor, right_motor, name="Attachments")
+        menu.register_dual_debug("drive", left_drive_motor, right_drive_motor, name="Drive")
+    else:
+        menu.register_motor_debug(left_motor, direction=1, index=1, name="Left Motor")
+        menu.register_motor_debug(right_motor, direction=1, index=2, name="Right Motor")
+        menu.register_motor_debug(left_drive_motor, direction=1, index=3, name="Left Drive")
+        menu.register_motor_debug(right_drive_motor, direction=1, index=4, name="Right Drive")
 
     menu.run()
 
